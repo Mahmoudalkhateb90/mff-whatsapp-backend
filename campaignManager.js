@@ -46,7 +46,7 @@ async function syncCampaignToFirestore(campaign) {
  * Creates and starts a new campaign for a specific user strictly in-memory.
  * Dispatches items to the Centralized Message Queue to prevent socket locking.
  */
-export async function createCampaign({ name, items, delaySeconds, messageTemplate, userId }) {
+export async function createCampaign({ name, items, delaySeconds, messageTemplate, userId, userEmail = null }) {
   if (!userId) {
     throw new Error('User ID is required to create a campaign');
   }
@@ -89,6 +89,7 @@ export async function createCampaign({ name, items, delaySeconds, messageTemplat
     delaySeconds: throttleSec,
     messageTemplate: templateStr,
     userId: userId,
+    userEmail: userEmail || null,
     errorMessage: null,
     isPaused: false,
     isCancelled: false,
@@ -106,6 +107,7 @@ export async function createCampaign({ name, items, delaySeconds, messageTemplat
   enqueueCampaignItems({
     campaignId,
     userId,
+    userEmail,
     items: normalizedItems,
     throttleDelayMs: throttleSec * 1000,
     onItemProcessed: async ({ success, err }) => {
@@ -123,14 +125,16 @@ export async function createCampaign({ name, items, delaySeconds, messageTemplat
       campaign.currentIndex++;
       campaign.updatedAt = new Date().toISOString();
 
-      if (campaign.currentIndex >= campaign.totalRecords) {
-        if (campaign.status !== 'failed') {
-          campaign.status = 'completed';
-        }
+      const isTerminal = campaign.currentIndex >= campaign.totalRecords || campaign.status === 'failed';
+      if (campaign.currentIndex >= campaign.totalRecords && campaign.status !== 'failed') {
+        campaign.status = 'completed';
         console.log(`[Campaign ${campaignId}] Finished with status ${campaign.status}. Sent: ${campaign.sentCount}, Failed: ${campaign.failedCount}`);
       }
 
-      syncCampaignToFirestore(campaign).catch(() => {});
+      // Sync to Firestore on terminal states or every 10 messages to protect Firestore write quota
+      if (isTerminal || campaign.currentIndex % 10 === 0) {
+        syncCampaignToFirestore(campaign).catch(() => {});
+      }
     }
   });
 
@@ -166,13 +170,17 @@ export async function pauseCampaign(campaignId, userId = null) {
     }
   }
 
-  if (campaign) {
+  if (campaign && (!userId || campaign.userId === userId)) {
     campaign.status = 'paused';
     campaign.isPaused = true;
     campaign.updatedAt = new Date().toISOString();
     pauseCampaignInQueue(targetId);
     syncCampaignToFirestore(campaign).catch(() => {});
     return { success: true, status: 'paused', id: targetId, ...campaign };
+  }
+
+  if (campaign && userId && campaign.userId !== userId) {
+    throw new Error('Unauthorized: You can only pause your own campaigns');
   }
 
   pauseCampaignInQueue(targetId);
@@ -197,13 +205,17 @@ export async function resumeCampaign(campaignId, userId = null) {
     }
   }
 
-  if (campaign) {
+  if (campaign && (!userId || campaign.userId === userId)) {
     campaign.status = 'running';
     campaign.isPaused = false;
     campaign.updatedAt = new Date().toISOString();
     resumeCampaignInQueue(targetId);
     syncCampaignToFirestore(campaign).catch(() => {});
     return { success: true, status: 'running', id: targetId, ...campaign };
+  }
+
+  if (campaign && userId && campaign.userId !== userId) {
+    throw new Error('Unauthorized: You can only resume your own campaigns');
   }
 
   resumeCampaignInQueue(targetId);
@@ -225,6 +237,10 @@ export async function cancelCampaign(campaignId, userId = null) {
         break;
       }
     }
+  }
+
+  if (campaign && userId && campaign.userId !== userId) {
+    throw new Error('Unauthorized: You can only cancel your own campaigns');
   }
 
   cancelCampaignInQueue(targetId);
@@ -249,21 +265,23 @@ export const stopCampaign = cancelCampaign;
 export async function getBroadcastStatus(userId, campaignId = null) {
   if (campaignId && activeCampaigns.has(campaignId)) {
     const c = activeCampaigns.get(campaignId);
-    return {
-      id: c.id,
-      name: c.name,
-      status: c.status,
-      totalRecords: c.totalRecords,
-      sentCount: c.sentCount,
-      failedCount: c.failedCount,
-      currentIndex: c.currentIndex,
-      delaySeconds: c.delaySeconds,
-      messageTemplate: c.messageTemplate,
-      errorMessage: c.errorMessage || null,
-      isPaused: c.isPaused,
-      isCancelled: c.isCancelled,
-      userId: c.userId
-    };
+    if (!userId || c.userId === userId) {
+      return {
+        id: c.id,
+        name: c.name,
+        status: c.status,
+        totalRecords: c.totalRecords,
+        sentCount: c.sentCount,
+        failedCount: c.failedCount,
+        currentIndex: c.currentIndex,
+        delaySeconds: c.delaySeconds,
+        messageTemplate: c.messageTemplate,
+        errorMessage: c.errorMessage || null,
+        isPaused: c.isPaused,
+        isCancelled: c.isCancelled,
+        userId: c.userId
+      };
+    }
   }
 
   if (userId) {

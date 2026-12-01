@@ -13,6 +13,8 @@ import {
   logoutSession, 
   sendWhatsAppMessage, 
   autoRestoreSessions,
+  getConnectedSession,
+  isUserConnecting,
   activeSockets,
   activeQRCodes,
   activeUserStatuses
@@ -128,7 +130,8 @@ app.post('/api/login', async (req, res) => {
 
 export async function requireAuth(req, res, next) {
   let userId = req.headers['x-user-id'];
-  const userEmail = req.headers['x-user-email'];
+  const rawEmail = req.headers['x-user-email'];
+  const userEmail = rawEmail ? String(rawEmail).trim().toLowerCase() : null;
   const authHeader = req.headers['authorization'];
 
   if (!userId && authHeader && authHeader.startsWith('Bearer ')) {
@@ -146,21 +149,29 @@ export async function requireAuth(req, res, next) {
     return res.status(401).json({ error: 'Missing x-user-id header' });
   }
 
-  if (userId === 'super-admin' || userEmail === 'mahmoud.alkhateeb@money.jo') {
+  req.userEmail = userEmail;
+
+  if (
+    userId === 'super-admin' ||
+    userId === 'mahmoud.alkhateeb@money.jo' ||
+    userEmail === 'mahmoud.alkhateeb@money.jo'
+  ) {
     req.userRole = 'Super Admin';
-    req.userId = userId || 'super-admin';
+    req.userId = 'super-admin';
     return next();
   }
 
-  const role = await getUserRole(userId);
+  const effectiveId = String(userId || userEmail);
+  const role = await getUserRole(effectiveId);
   req.userRole = role;
-  req.userId = userId;
+  req.userId = effectiveId;
   next();
 }
 
 export async function requireSuperAdmin(req, res, next) {
   let userId = req.headers['x-user-id'];
-  const userEmail = req.headers['x-user-email'];
+  const rawEmail = req.headers['x-user-email'];
+  const userEmail = rawEmail ? String(rawEmail).trim().toLowerCase() : null;
   const authHeader = req.headers['authorization'];
 
   if (!userId && authHeader && authHeader.startsWith('Bearer ')) {
@@ -174,23 +185,30 @@ export async function requireSuperAdmin(req, res, next) {
     userId = req.body.userId;
   }
 
-  if (userId === 'super-admin' || userEmail === 'mahmoud.alkhateeb@money.jo') {
+  req.userEmail = userEmail;
+
+  if (
+    userId === 'super-admin' ||
+    userId === 'mahmoud.alkhateeb@money.jo' ||
+    userEmail === 'mahmoud.alkhateeb@money.jo'
+  ) {
     req.userRole = 'Super Admin';
-    req.userId = userId || 'super-admin';
+    req.userId = 'super-admin';
     return next();
   }
 
-  if (!userId) {
+  if (!userId && !userEmail) {
     return res.status(401).json({ error: 'Missing x-user-id header' });
   }
 
-  const role = await getUserRole(userId);
+  const effectiveId = String(userId || userEmail);
+  const role = await getUserRole(effectiveId);
   if (role !== 'Super Admin') {
     return res.status(403).json({ error: 'Insufficient permissions' });
   }
 
   req.userRole = role;
-  req.userId = userId;
+  req.userId = effectiveId;
   next();
 }
 
@@ -308,7 +326,7 @@ app.post('/api/session/start', requireAuth, async (req, res) => {
   }
 
   try {
-    const result = await startFreshSession(userId);
+    const result = await startFreshSession(userId, { userEmail: req.userEmail });
     res.json(result);
   } catch (error) {
     console.error(`[StartFreshSession] Error for user ${userId}:`, error);
@@ -369,7 +387,7 @@ app.post('/api/sessions/start', requireAuth, async (req, res) => {
   }
 
   try {
-    const result = await startFreshSession(userId);
+    const result = await startFreshSession(userId, { userEmail: req.userEmail });
     res.json(result);
   } catch (error) {
     console.error(`[StartSession] Error for user ${userId}:`, error);
@@ -414,8 +432,17 @@ const handleSendMessage = async (req, res) => {
     if (!to || !message) {
       return res.status(400).json({ error: 'Missing to or message' });
     }
+
+    const session = getConnectedSession(req.userId, req.userEmail);
+    if (!session && !isUserConnecting(req.userId)) {
+      return res.status(400).json({
+        error: 'WhatsApp session is not connected for your account. Please scan the QR code first.'
+      });
+    }
+
     const result = enqueueMessage({
       userId: req.userId,
+      userEmail: req.userEmail,
       to,
       message,
       priority: 'high'
@@ -475,7 +502,8 @@ const handleCreateCampaign = async (req, res) => {
       items: rawItems,
       delaySeconds: delaySeconds || req.body?.throttleDelay || 3,
       messageTemplate: template,
-      userId: targetUserId
+      userId: targetUserId,
+      userEmail: req.userEmail
     });
     // Immediately respond with 202 Accepted to prevent UI lag or freeze
     res.status(202).json({
@@ -576,7 +604,8 @@ app.get('/api/analytics/metrics', requireAuth, async (req, res) => {
       userRole: req.userRole,
       agentId: agentId || 'all'
     });
-    res.json(metrics);
+    const totalActiveSessions = Array.from(activeSockets.values()).filter(s => s?.status === 'connected').length;
+    res.json({ ...metrics, totalActiveSessions });
   } catch (error) {
     console.error('[API] Analytics metrics error:', error);
     res.status(500).json({ error: 'Failed to fetch analytics metrics' });

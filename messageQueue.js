@@ -139,6 +139,7 @@ async function runWorker() {
 
       const { item, type, campaignQueue } = next;
       const targetUserId = item.userId || campaignQueue?.userId;
+      const targetUserEmail = item.userEmail || campaignQueue?.userEmail || null;
 
       // Skip cancelled items
       if (item.isCancelled || (campaignQueue && campaignQueue.isCancelled)) {
@@ -150,8 +151,8 @@ async function runWorker() {
         continue;
       }
 
-      // Retrieve the connected session/socket for this user or active WhatsApp session
-      const userSock = getConnectedSession(targetUserId);
+      // Retrieve the connected session/socket strictly for this user
+      const userSock = getConnectedSession(targetUserId, targetUserEmail);
       const actualSock = userSock?.sock || (typeof userSock?.sendMessage === 'function' ? userSock : null);
       const isConnected = userSock?.status === 'connected' || (actualSock && typeof actualSock.sendMessage === 'function');
 
@@ -234,7 +235,7 @@ async function runWorker() {
 
         console.log(`[MessageQueue] Dispatching [${type.toUpperCase()}] message to ${cleanPhone} (User: ${targetUserId}, Campaign: ${item.campaignId || 'Direct'})...`);
         
-        const result = await sendWhatsAppMessageDirect(targetUserId, cleanPhone, item.message);
+        const result = await sendWhatsAppMessageDirect(targetUserId, cleanPhone, item.message, targetUserEmail);
 
         item.status = 'sent';
         item.messageId = result?.messageId || `msg_${Date.now()}`;
@@ -303,8 +304,11 @@ async function runWorker() {
           console.log(`[MessageQueue] Anti-Ban Protection: Dispatched 30 bulk messages. Pausing for 10-second cool-down break...`);
           await new Promise(r => setTimeout(r, 10000));
         } else {
-          // Fast & safe humanized randomized jitter between 2.0 and 4.0 seconds
-          const jitterDelayMs = Math.floor(Math.random() * 2000) + 2000; // 2000ms - 4000ms
+          // Humanized randomized jitter between 2.0 and 4.0 seconds (or higher if user requested >= 5s)
+          const minDelay = item.throttleDelayMs > 4000 ? item.throttleDelayMs : 2000;
+          const jitterDelayMs = item.throttleDelayMs > 4000
+            ? minDelay + Math.floor(Math.random() * 1500)
+            : Math.floor(Math.random() * 2000) + 2000; // 2000ms - 4000ms
           await new Promise(r => setTimeout(r, jitterDelayMs));
         }
       }
@@ -326,6 +330,7 @@ async function runWorker() {
  */
 export function enqueueMessage({
   userId,
+  userEmail = null,
   to,
   message,
   campaignId = null,
@@ -340,6 +345,7 @@ export function enqueueMessage({
   const queueItem = {
     id,
     userId,
+    userEmail,
     to: cleanPhone,
     message,
     campaignId,
@@ -376,6 +382,7 @@ export function enqueueMessage({
 export function enqueueCampaignItems({
   campaignId,
   userId,
+  userEmail = null,
   items,
   throttleDelayMs = 2500,
   onItemProcessed = null
@@ -390,6 +397,7 @@ export function enqueueCampaignItems({
     const queueItem = {
       id,
       userId,
+      userEmail,
       to: cleanPhone,
       message: item.message,
       campaignId,
@@ -418,6 +426,7 @@ export function enqueueCampaignItems({
     bulkCampaignQueues.set(campaignId, {
       campaignId,
       userId,
+      userEmail,
       items: queuedItems,
       isPaused: false,
       isCancelled: false,
