@@ -314,16 +314,17 @@ export async function startWhatsAppSession(userId, options = {}) {
     }, maxWaitMs);
 
     try {
-      const sock = makeWASocket({
+        const sock = makeWASocket({
         version,
-        browser: Browsers.macOS('Desktop'),
+        browser: ['Ubuntu', 'Chrome', '122.0.6261.128'], // استخدام بصمة متصفح سطح مكتب مستقرة وغير محظورة
         auth: state,
         printQRInTerminal: false,
         logger,
         syncFullHistory: false,
-        connectTimeoutMs: 18000,
-        keepAliveIntervalMs: 20000,
-        defaultQueryTimeoutMs: 18000
+        connectTimeoutMs: 30000,
+        keepAliveIntervalMs: 25000,
+        defaultQueryTimeoutMs: 30000,
+        markOnlineOnConnect: false
       });
 
       sockRef = sock;
