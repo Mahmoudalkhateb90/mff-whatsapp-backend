@@ -1,8 +1,0 @@
-{
-  "name": "MFF WhatsApp Manager",
-  "description": "Enterprise WhatsApp session manager with Firestore remote auth store, bulk campaigns, and real-time delivery reports.",
-  "requestFramePermissions": [],
-  "majorCapabilities": [
-    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
-  ]
-}
