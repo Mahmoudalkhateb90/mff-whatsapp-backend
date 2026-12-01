@@ -1,5 +1,6 @@
 import {
   makeWASocket,
+  Browsers,
   DisconnectReason,
   fetchLatestBaileysVersion,
   fetchLatestWaWebVersion,
@@ -320,7 +321,7 @@ export async function startWhatsAppSession(userId, options = {}) {
     try {
       const sock = makeWASocket({
         version,
-        browser: ['Ubuntu', 'Chrome', '20.0.04'],
+        browser: Browsers.macOS('Desktop'),
         auth: state,
         printQRInTerminal: false,
         logger,
@@ -333,6 +334,13 @@ export async function startWhatsAppSession(userId, options = {}) {
       sockRef = sock;
       sessionEntry.sock = sock;
 
+      // Guard WebSocket 'error' events so handshake failures (e.g. 405) never crash Node.js
+      if (sock.ws && typeof sock.ws.on === 'function') {
+        sock.ws.on('error', (wsErr) => {
+          console.warn(`[WhatsApp] WebSocket error caught gracefully for user ${userId}:`, wsErr?.message || wsErr);
+        });
+      }
+
       sock.ev.on('creds.update', async () => {
         try {
           await saveCreds();
@@ -342,132 +350,161 @@ export async function startWhatsAppSession(userId, options = {}) {
       });
 
       sock.ev.on('connection.update', async (update) => {
-        // Ignore stale events from a replaced socket
-        if (activeSockets.get(userId) !== sessionEntry || sessionEntry.sock !== sock) {
-          return;
-        }
-
-        const { connection, lastDisconnect, qr } = update;
-
-        // In-Memory QR Code generation
-        if (qr) {
-          try {
-            const qrBase64 = await QRCode.toDataURL(qr);
-            sessionEntry.status = 'qr';
-            sessionEntry.qrBase64 = qrBase64;
-            
-            // Store purely in RAM
-            activeQRCodes.set(userId, qrBase64);
-            activeUserStatuses.set(userId, { status: 'qr', phone: null, qr: qrBase64 });
-            console.log(`[WhatsApp] In-memory QR code ready for user ${userId}`);
-
-            finalize({ status: 'qr', qr: qrBase64 });
-          } catch (err) {
-            console.error(`[WhatsApp] QR generation error for ${userId}:`, err);
-          }
-        }
-
-        // Connection open
-        if (connection === 'open') {
-          const rawPhone = sock.user?.id ? (sock.user.id.split(':')[0] || sock.user.id) : null;
-          console.log(`[WhatsApp] Connected successfully for user ${userId} (Phone: ${rawPhone})`);
-          
-          sessionEntry.status = 'connected';
-          sessionEntry.qrBase64 = null;
-          sessionEntry.phone = rawPhone;
-          sessionEntry.sock = sock;
-          sessionEntry.user = sock.user;
-          sessionEntry.sendMessage = (jid, content, opts) => sock.sendMessage(jid, content, opts);
-          
-          // MUST ensure the socket is saved back into the global map for Bulk Queue
-          activeSockets.set(userId, sessionEntry);
-
-          // Clear QR and mark connected in memory
-          activeQRCodes.delete(userId);
-          activeUserStatuses.set(userId, { status: 'connected', phone: rawPhone, qr: null });
-
-          finalize({ status: 'connected', phone: rawPhone });
-        }
-
-        // Connection close
-        if (connection === 'close') {
-          const error = lastDisconnect?.error;
-          const statusCode =
-            error?.output?.statusCode ||
-            error?.output?.payload?.statusCode ||
-            error?.statusCode;
-          console.log(`[WhatsApp] Connection closed for user ${userId}. StatusCode: ${statusCode}`);
-
-          // Handle Code 515 (Restart Required) with bounded retries
-          if ((statusCode === 515 || statusCode === DisconnectReason.restartRequired) && restartCount < 2) {
-            console.log(`[WhatsApp] Disconnect code 515 for user ${userId}. Restarting in memory...`);
-            sessionEntry.status = 'connecting';
-            activeUserStatuses.set(userId, { status: 'connecting', phone: sessionEntry.phone || null, qr: null });
-            
-            startWhatsAppSession(userId, {
-              forceFresh: false,
-              isRestart: true,
-              maxWaitMs,
-              restartCount: restartCount + 1,
-              retryCount,
-              userEmail: sessionEntry.userEmail
-            }).then((res) => {
-              finalize(res);
-            }).catch((err) => {
-              console.error(`[WhatsApp] Restart error for ${userId}:`, err);
-              finalize({ status: 'disconnected', qr: null, error: err?.message || 'Restart failed' });
-            });
+        try {
+          // Ignore stale events from a replaced socket
+          if (activeSockets.get(userId) !== sessionEntry || sessionEntry.sock !== sock) {
             return;
           }
 
-          // Stale / invalid / logged-out / rejected handshake (405 or 401 loggedOut auto-clean)
-          const isStaleOrInvalidAuth =
-            statusCode === 401 ||
-            statusCode === DisconnectReason.loggedOut ||
-            statusCode === 403 ||
-            statusCode === 405 ||
-            statusCode === 500 ||
-            statusCode === DisconnectReason.badSession ||
-            (!forceFresh && statusCode !== 515);
+          const { connection, lastDisconnect, qr } = update;
 
-          if (statusCode === 405 && Date.now() - versionCache.timestamp > 60000) {
-            // Invalidate cached WA version if server rejected with 405 so next attempt refreshes
-            versionCache.timestamp = 0;
-          }
+          // In-Memory QR Code generation
+          if (qr) {
+            try {
+              const qrBase64 = await QRCode.toDataURL(qr);
+              sessionEntry.status = 'qr';
+              sessionEntry.qrBase64 = qrBase64;
+              
+              // Store purely in RAM
+              activeQRCodes.set(userId, qrBase64);
+              activeUserStatuses.set(userId, { status: 'qr', phone: null, qr: qrBase64 });
+              console.log(`[WhatsApp] In-memory QR code ready for user ${userId}`);
 
-          if (isStaleOrInvalidAuth) {
-            console.log(`[WhatsApp] Clearing stale/invalid auth folder for user ${userId} (code: ${statusCode}).`);
-            await clearUserAuthDirs(userId);
-
-            // If restoring an idle session failed (not explicit 401 logout), automatically retry once with a fresh QR
-            if (!forceFresh && statusCode !== 401 && statusCode !== DisconnectReason.loggedOut && retryCount < 1) {
-              console.log(`[WhatsApp] Auto-recovering from stale session for ${userId} by generating a fresh QR code...`);
-              startWhatsAppSession(userId, {
-                forceFresh: true,
-                isRestart: false,
-                maxWaitMs,
-                retryCount: retryCount + 1,
-                userEmail: sessionEntry.userEmail
-              })
-                .then((res) => finalize(res))
-                .catch((err) => finalize({ status: 'disconnected', qr: null, error: err?.message }));
-              return;
+              finalize({ status: 'qr', qr: qrBase64 });
+            } catch (err) {
+              console.error(`[WhatsApp] QR generation error for ${userId}:`, err);
             }
           }
 
+          // Connection open
+          if (connection === 'open') {
+            const rawPhone = sock.user?.id ? (sock.user.id.split(':')[0] || sock.user.id) : null;
+            console.log(`[WhatsApp] Connected successfully for user ${userId} (Phone: ${rawPhone})`);
+            
+            sessionEntry.status = 'connected';
+            sessionEntry.qrBase64 = null;
+            sessionEntry.phone = rawPhone;
+            sessionEntry.sock = sock;
+            sessionEntry.user = sock.user;
+            sessionEntry.sendMessage = (jid, content, opts) => sock.sendMessage(jid, content, opts);
+            
+            // MUST ensure the socket is saved back into the global map for Bulk Queue
+            activeSockets.set(userId, sessionEntry);
+
+            // Clear QR and mark connected in memory
+            activeQRCodes.delete(userId);
+            activeUserStatuses.set(userId, { status: 'connected', phone: rawPhone, qr: null });
+
+            finalize({ status: 'connected', phone: rawPhone });
+          }
+
+          // Connection close
+          if (connection === 'close') {
+            const error = lastDisconnect?.error;
+            const statusCode =
+              error?.output?.statusCode ||
+              error?.output?.payload?.statusCode ||
+              error?.statusCode;
+
+            if (statusCode === 405) {
+              console.warn(
+                `[WhatsApp] WARNING: Connection rejected with StatusCode 405 for user ${userId} (${error?.message || 'Connection Failure'}). Clearing session state safely so QR generation can be retried without crashing.`
+              );
+              versionCache.timestamp = 0;
+            } else {
+              console.log(`[WhatsApp] Connection closed for user ${userId}. StatusCode: ${statusCode}`);
+            }
+
+            // Handle Code 515 (Restart Required) with bounded retries
+            if ((statusCode === 515 || statusCode === DisconnectReason.restartRequired) && restartCount < 2) {
+              console.log(`[WhatsApp] Disconnect code 515 for user ${userId}. Restarting in memory...`);
+              sessionEntry.status = 'connecting';
+              activeUserStatuses.set(userId, { status: 'connecting', phone: sessionEntry.phone || null, qr: null });
+              
+              startWhatsAppSession(userId, {
+                forceFresh: false,
+                isRestart: true,
+                maxWaitMs,
+                restartCount: restartCount + 1,
+                retryCount,
+                userEmail: sessionEntry.userEmail
+              }).then((res) => {
+                finalize(res);
+              }).catch((err) => {
+                console.error(`[WhatsApp] Restart error for ${userId}:`, err);
+                finalize({ status: 'disconnected', qr: null, error: err?.message || 'Restart failed' });
+              });
+              return;
+            }
+
+            // Stale / invalid / logged-out / rejected handshake (405 or 401 loggedOut auto-clean)
+            const isStaleOrInvalidAuth =
+              statusCode === 401 ||
+              statusCode === DisconnectReason.loggedOut ||
+              statusCode === 403 ||
+              statusCode === 405 ||
+              statusCode === 500 ||
+              statusCode === DisconnectReason.badSession ||
+              (!forceFresh && statusCode !== 515);
+
+            if (isStaleOrInvalidAuth) {
+              console.log(`[WhatsApp] Clearing stale/invalid auth folder for user ${userId} (code: ${statusCode}).`);
+              await clearUserAuthDirs(userId);
+
+              // If restoring an idle session failed (not explicit 401 logout), automatically retry once with a fresh QR
+              if (!forceFresh && statusCode !== 401 && statusCode !== DisconnectReason.loggedOut && retryCount < 1) {
+                console.log(`[WhatsApp] Auto-recovering from stale session for ${userId} by generating a fresh QR code...`);
+                startWhatsAppSession(userId, {
+                  forceFresh: true,
+                  isRestart: false,
+                  maxWaitMs,
+                  retryCount: retryCount + 1,
+                  userEmail: sessionEntry.userEmail
+                })
+                  .then((res) => finalize(res))
+                  .catch((err) => finalize({ status: 'disconnected', qr: null, error: err?.message }));
+                return;
+              }
+            }
+
+            try {
+              sock?.ws?.close();
+              sock?.end?.(undefined);
+            } catch (e) {}
+
+            sessionEntry.status = 'disconnected';
+            sessionEntry.qrBase64 = null;
+            sessionEntry.phone = null;
+            sessionEntry.sock = null;
+
+            activeSockets.delete(userId);
+            activeQRCodes.delete(userId);
+            activeUserStatuses.set(userId, { status: 'disconnected', phone: null, qr: null });
+
+            const closeMessage =
+              statusCode === 405
+                ? 'WhatsApp connection rejected (StatusCode 405). Session reset safely—please click "Generate My QR Code" to try again.'
+                : `Socket closed (${statusCode || 'unknown'})`;
+
+            finalize({
+              status: 'disconnected',
+              qr: null,
+              error: closeMessage
+            });
+          }
+        } catch (handlerErr) {
+          console.warn(`[WhatsApp] Caught unexpected error in connection.update for user ${userId}:`, handlerErr?.message || handlerErr);
           sessionEntry.status = 'disconnected';
           sessionEntry.qrBase64 = null;
           sessionEntry.phone = null;
           sessionEntry.sock = null;
-
           activeSockets.delete(userId);
           activeQRCodes.delete(userId);
           activeUserStatuses.set(userId, { status: 'disconnected', phone: null, qr: null });
-
           finalize({
             status: 'disconnected',
             qr: null,
-            error: `Socket closed (${statusCode || 'unknown'})`
+            error: handlerErr?.message || 'WhatsApp connection error. Please try generating a QR code again.'
           });
         }
       });
